@@ -1,0 +1,18 @@
+# terraform-example/terraform.tfvars.example
+# Copy to terraform.tfvars and fill in real values (never commit terraform.tfvars)
+
+prefix      = "aiprg"
+environment = "dev"
+location    = "uksouth"
+
+# Set via environment variable in CI:  TF_VAR_sql_admin_password
+sql_admin_password      = "REPLACE_WITH_SECURE_PASSWORD"
+sql_aad_admin_object_id = "00000000-0000-0000-0000-000000000000"
+
+common_tags = {
+  environment = "dev"
+  owner       = "platform-team"
+  cost_centre = "CC-1234"
+  managed_by  = "terraform"
+  project     = "ai-pr-guard-example"
+}

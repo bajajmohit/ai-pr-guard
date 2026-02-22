@@ -1,0 +1,7 @@
+# Prompt Flow runtime dependencies
+promptflow>=1.14.0
+promptflow-tools>=1.4.0
+promptflow-azure>=1.14.0
+azure-ai-ml>=1.18.0
+azure-identity>=1.18.0
+openai>=1.40.0

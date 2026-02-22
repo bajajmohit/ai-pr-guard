@@ -1,0 +1,218 @@
+name: AI PR Guard – Terraform Review
+
+on:
+  pull_request:
+    paths:
+      - "**.tf"
+      - "**.tfvars"
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write   # needed if using OIDC federated credential
+
+concurrency:
+  group: ai-pr-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: "1.8.5"
+  TF_WORKING_DIR: "terraform-example"
+  CHECKOV_VERSION: "3.2.0"
+
+jobs:
+  terraform-analysis:
+    name: Terraform Static Analysis
+    runs-on: ubuntu-latest
+    outputs:
+      plan_json: ${{ steps.export_plan.outputs.plan_json_b64 }}
+      diff_output: ${{ steps.git_diff.outputs.diff_b64 }}
+      checkov_output: ${{ steps.checkov.outputs.checkov_b64 }}
+      lint_issues: ${{ steps.fmt.outputs.lint_issues }}
+
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # ── Lint ────────────────────────────────────────────────────────────────
+      - name: Terraform fmt check
+        id: fmt
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          FMT_OUT=$(terraform fmt -check -recursive -diff 2>&1)
+          FMT_RC=$?
+          set -e
+          echo "lint_issues<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$FMT_OUT" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          # Don't fail the job – AI Guard will flag it
+          exit 0
+
+      # ── Init + Validate ─────────────────────────────────────────────────────
+      - name: Terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -backend=false -input=false
+
+      - name: Terraform validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # ── Plan ────────────────────────────────────────────────────────────────
+      - name: Terraform plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+        run: |
+          terraform plan \
+            -var-file="terraform.tfvars.example" \
+            -out=tfplan \
+            -input=false \
+            -compact-warnings \
+            2>&1 || true   # soft-fail so review still runs
+
+      - name: Export plan as JSON
+        id: export_plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          if [ -f tfplan ]; then
+            terraform show -json tfplan > plan.json
+          else
+            echo '{"format_version":"1.2","resource_changes":[]}' > plan.json
+          fi
+          B64=$(base64 -w0 plan.json)
+          echo "plan_json_b64=$B64" >> "$GITHUB_OUTPUT"
+
+      # ── Git diff for changed .tf files ──────────────────────────────────────
+      - name: Collect git diff
+        id: git_diff
+        run: |
+          BASE=${{ github.event.pull_request.base.sha }}
+          HEAD=${{ github.event.pull_request.head.sha }}
+          DIFF=$(git diff "$BASE".."$HEAD" -- '*.tf' '*.tfvars' 2>/dev/null | head -c 32000)
+          B64=$(echo "$DIFF" | base64 -w0)
+          echo "diff_b64=$B64" >> "$GITHUB_OUTPUT"
+
+      # ── Checkov (SAST) ──────────────────────────────────────────────────────
+      - name: Install Checkov
+        run: pip install checkov==${{ env.CHECKOV_VERSION }} --quiet
+
+      - name: Run Checkov
+        id: checkov
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          checkov -d . \
+            --framework terraform \
+            --output json \
+            --compact \
+            --soft-fail \
+            > checkov_output.json 2>/dev/null
+          set -e
+          B64=$(base64 -w0 checkov_output.json)
+          echo "checkov_b64=$B64" >> "$GITHUB_OUTPUT"
+
+      # ── Upload artefacts ────────────────────────────────────────────────────
+      - name: Upload analysis artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-analysis-${{ github.event.pull_request.number }}
+          path: |
+            ${{ env.TF_WORKING_DIR }}/plan.json
+            ${{ env.TF_WORKING_DIR }}/checkov_output.json
+          retention-days: 7
+
+  ai-review:
+    name: AI Review via Azure AI Foundry
+    needs: terraform-analysis
+    runs-on: ubuntu-latest
+    environment: ai-pr-guard   # optional environment protection
+
+    steps:
+      - name: Checkout (scripts only)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install requests==2.32.3 --quiet
+
+      # ── Decode artefacts from previous job ─────────────────────────────────
+      - name: Decode artefacts
+        id: decode
+        run: |
+          echo "${{ needs.terraform-analysis.outputs.plan_json }}" \
+            | base64 -d > plan.json
+          echo "${{ needs.terraform-analysis.outputs.diff_output }}" \
+            | base64 -d > tf_diff.txt
+          echo "${{ needs.terraform-analysis.outputs.checkov_output }}" \
+            | base64 -d > checkov_output.json
+
+      # ── Assemble payload and call Prompt Flow ───────────────────────────────
+      - name: Call Azure AI Foundry Prompt Flow
+        id: ai_review
+        env:
+          PROMPT_FLOW_ENDPOINT: ${{ secrets.PROMPT_FLOW_ENDPOINT }}
+          PROMPT_FLOW_API_KEY: ${{ secrets.PROMPT_FLOW_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO_NAME: ${{ github.repository }}
+          LINT_ISSUES: ${{ needs.terraform-analysis.outputs.lint_issues }}
+        run: |
+          python .github/scripts/call_prompt_flow.py \
+            --plan-json plan.json \
+            --diff tf_diff.txt \
+            --checkov checkov_output.json \
+            --output review_result.json
+
+      # ── Post PR comment ─────────────────────────────────────────────────────
+      - name: Format and post PR comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python .github/scripts/format_pr_comment.py \
+            --review review_result.json \
+            --pr-number "$PR_NUMBER" \
+            --repo "$REPO_NAME"
+
+      # ── Fail job on CRITICAL / HIGH risk ────────────────────────────────────
+      - name: Enforce risk gate
+        run: |
+          python - <<'EOF'
+          import json, sys
+          with open("review_result.json") as f:
+              r = json.load(f)
+          label = r.get("risk_label", "UNKNOWN")
+          score = r.get("risk_score", 0)
+          print(f"Risk: {label} ({score}/10)")
+          if label in ("CRITICAL",):
+              print("::error::PR blocked – CRITICAL risk score. Fix must-fix issues before merging.")
+              sys.exit(1)
+          EOF
+
+      - name: Upload review result
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-review-${{ github.event.pull_request.number }}
+          path: review_result.json
+          retention-days: 30

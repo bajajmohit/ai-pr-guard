@@ -1,0 +1,111 @@
+$schema: https://azuremlschemas.azureedge.net/promptflow/latest/Flow.schema.json
+name: terraform_pr_review
+display_name: Terraform PR Review Flow
+description: |
+  Reviews Terraform pull requests for security issues, cost flags,
+  compliance violations, and generates HCL patch suggestions.
+
+inputs:
+  pr_metadata:
+    type: object
+    default: {}
+  terraform_diff:
+    type: string
+    default: ""
+  terraform_plan_json:
+    type: string
+    default: ""
+  resource_summary:
+    type: list
+    default: []
+  checkov_results:
+    type: string
+    default: ""
+  lint_issues:
+    type: string
+    default: ""
+
+outputs:
+  review_result:
+    type: object
+    reference: ${format_output.output}
+
+nodes:
+  # ── Node 1: Classify Changes ───────────────────────────────────────────────
+  - name: classify_changes
+    type: llm
+    source:
+      type: code
+      path: classify_changes.jinja2
+    inputs:
+      deployment_name: gpt-4o
+      temperature: 0.1
+      max_tokens: 1500
+      terraform_diff: ${inputs.terraform_diff}
+      resource_summary: ${inputs.resource_summary}
+      lint_issues: ${inputs.lint_issues}
+    connection: azure_openai_connection
+    api: chat
+
+  # ── Node 2: Security Review ───────────────────────────────────────────────
+  - name: security_review
+    type: llm
+    source:
+      type: code
+      path: security_review.jinja2
+    inputs:
+      deployment_name: gpt-4o
+      temperature: 0.1
+      max_tokens: 3000
+      terraform_diff: ${inputs.terraform_diff}
+      terraform_plan_json: ${inputs.terraform_plan_json}
+      checkov_results: ${inputs.checkov_results}
+      classification: ${classify_changes.output}
+    connection: azure_openai_connection
+    api: chat
+
+  # ── Node 3: Cost & Compliance Review ─────────────────────────────────────
+  - name: cost_compliance_review
+    type: llm
+    source:
+      type: code
+      path: cost_compliance_review.jinja2
+    inputs:
+      deployment_name: gpt-4o
+      temperature: 0.1
+      max_tokens: 2000
+      terraform_diff: ${inputs.terraform_diff}
+      resource_summary: ${inputs.resource_summary}
+      pr_metadata: ${inputs.pr_metadata}
+      classification: ${classify_changes.output}
+    connection: azure_openai_connection
+    api: chat
+
+  # ── Node 4: Generate Patches ──────────────────────────────────────────────
+  - name: generate_patches
+    type: llm
+    source:
+      type: code
+      path: generate_patches.jinja2
+    inputs:
+      deployment_name: gpt-4o
+      temperature: 0.15
+      max_tokens: 3000
+      terraform_diff: ${inputs.terraform_diff}
+      security_findings: ${security_review.output}
+      classification: ${classify_changes.output}
+    connection: azure_openai_connection
+    api: chat
+
+  # ── Node 5: Format Output ─────────────────────────────────────────────────
+  - name: format_output
+    type: python
+    source:
+      type: code
+      path: format_output.py
+    inputs:
+      classification_raw: ${classify_changes.output}
+      security_raw: ${security_review.output}
+      cost_compliance_raw: ${cost_compliance_review.output}
+      patches_raw: ${generate_patches.output}
+      pr_metadata: ${inputs.pr_metadata}
